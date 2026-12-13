@@ -1,13 +1,75 @@
 rules_version = '2';
 service cloud.firestore {
  match /databases/{database}/documents {
-  match /users/{uid}/colonies/{colonyId} {
-   allow read, delete: if request.auth != null && request.auth.uid == uid;
-   allow create, update: if request.auth != null && request.auth.uid == uid
-    && request.resource.data.id == colonyId
-    && request.resource.data.name is string
-    && request.resource.data.name.size() <= 80
-    && request.resource.data.logs is list;
+  function signed() { return request.auth != null; }
+  function own(uid) { return signed() && request.auth.uid == uid; }
+  function admin() { return signed() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.enabled == true; }
+  function text(v, n) { return v is string && v.size() <= n; }
+  function nonempty(v,n) { return text(v,n) && v.size() > 0; }
+  function date(v) { return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
+  function exact(fields) { return request.resource.data.keys().hasAll(fields) && request.resource.data.keys().hasOnly(fields); }
+  function postExists(pid) { return exists(/databases/$(database)/documents/posts/$(pid)); }
+  match /users/{uid}/colonies/{cid} {
+   allow read, delete: if own(uid);
+   allow create, update: if own(uid) && request.resource.data.id == cid
+    && nonempty(request.resource.data.name,80) && request.resource.data.logs is list;
+   match /photos/{pid} {
+    allow read, delete: if own(uid);
+    allow create, update: if own(uid) && exists(/databases/$(database)/documents/users/$(uid)/colonies/$(cid))
+     && exact(['id','date','note','image']) && request.resource.data.id == pid
+     && date(request.resource.data.date) && text(request.resource.data.note,300)
+     && text(request.resource.data.image,180000) && request.resource.data.image.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$');
+   }
+  }
+  // Only trusted Firebase console operators can grant admin privileges.
+  match /admins/{uid} { allow get: if own(uid); allow list, write: if false; }
+  match /profiles/{uid} {
+   allow read: if signed();
+   allow create, update: if own(uid) && exact(['uid','nickname','bio']) && request.resource.data.uid == uid && nonempty(request.resource.data.nickname,40) && text(request.resource.data.bio,500);
+   allow delete: if own(uid);
+  }
+  match /posts/{pid} {
+   allow read: if signed();
+   allow create: if signed() && exact(['owner','title','body','created']) && request.resource.data.owner == request.auth.uid && nonempty(request.resource.data.title,100) && nonempty(request.resource.data.body,2000) && request.resource.data.created is int;
+   allow delete: if signed() && (resource.data.owner == request.auth.uid || admin());
+   allow update: if false;
+   match /likes/{uid} {
+    allow read: if signed() && postExists(pid);
+    allow create: if own(uid) && postExists(pid) && exact(['owner']) && request.resource.data.owner == uid;
+    allow delete: if own(uid);
+    allow update: if false;
+   }
+   match /comments/{cid} {
+    allow read: if signed() && postExists(pid);
+    allow create: if signed() && postExists(pid) && exact(['owner','body','created']) && request.resource.data.owner == request.auth.uid && nonempty(request.resource.data.body,500) && request.resource.data.created is int;
+    allow delete: if signed() && (resource.data.owner == request.auth.uid || admin());
+    allow update: if false;
+   }
+  }
+  match /follows/{fid} {
+   // Query must constrain owner to current user; other accounts cannot see follow lists.
+   allow get: if signed() && (resource == null || resource.data.owner == request.auth.uid);
+   allow list: if signed() && resource.data.owner == request.auth.uid;
+   allow create: if signed() && exact(['owner','target']) && request.resource.data.owner == request.auth.uid && nonempty(request.resource.data.target,128) && request.resource.data.target != request.auth.uid && fid == request.auth.uid + '_' + request.resource.data.target;
+   allow delete: if signed() && resource.data.owner == request.auth.uid;
+   allow update: if false;
+  }
+  match /flights/{fid} {
+   allow read: if signed();
+   allow create: if signed() && exact(['owner','species','city','date','note','created']) && request.resource.data.owner == request.auth.uid && nonempty(request.resource.data.species,100) && request.resource.data.city in ['基隆','臺北','新北','桃園','新竹市','新竹縣','苗栗','臺中','彰化','南投','雲林','嘉義市','嘉義縣','臺南','高雄','屏東','宜蘭','花蓮','臺東','澎湖','金門','連江'] && date(request.resource.data.date) && text(request.resource.data.note,500) && request.resource.data.created is int;
+   allow delete: if signed() && (resource.data.owner == request.auth.uid || admin());
+   allow update: if false;
+  }
+  match /species/{sid} {
+   allow read: if signed();
+   allow create, update: if admin() && exact(['name','scientific','note']) && nonempty(request.resource.data.name,80) && text(request.resource.data.scientific,120) && text(request.resource.data.note,2000);
+   allow delete: if admin();
+  }
+  match /feedback/{fid} {
+   allow read: if signed() && (resource.data.owner == request.auth.uid || admin());
+   allow create: if signed() && exact(['owner','kind','target','body','created','status']) && request.resource.data.owner == request.auth.uid && request.resource.data.kind in ['意見','日誌檢舉','婚飛檢舉'] && text(request.resource.data.target,128) && nonempty(request.resource.data.body,1500) && request.resource.data.created is int && request.resource.data.status == '待處理';
+   allow update: if admin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) && request.resource.data.status in ['待處理','已處理'];
+   allow delete: if admin();
   }
  }
 }
